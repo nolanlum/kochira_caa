@@ -3,3 +3,4 @@ requests
 markovify
 nltk
 google-genai
+litellm
