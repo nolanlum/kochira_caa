@@ -6,6 +6,7 @@ Allows the bot to query the Gemini API to generate text.
 
 import ipaddress
 import json
+import logging
 import socket
 import textwrap
 from datetime import date
@@ -66,9 +67,26 @@ class Config(Config):
         api_base = config.Field(doc="LiteLLM API base URL.")
     litellm = config.Field(doc="LiteLLM config", type=LiteLLM)
 
+
 @service.setup
 def initialize_apis(ctx):
     litellm.suppress_debug_info = True
+
+    # Clear LiteLLM's default stream handlers to prevent duplicate log entries.
+    for name in ("LiteLLM", "LiteLLM Proxy", "LiteLLM Router"):
+        logging.getLogger(name).handlers.clear()
+    litellm_logger = logging.getLogger("LiteLLM")
+
+    def _strip_litellm_msg(record):
+        record.msg = str(record.msg).strip()
+        return True
+
+    # Replace rather than stack the filter when the service is reloaded.
+    for f in list(litellm_logger.filters):
+        if getattr(f, "__name__", None) == _strip_litellm_msg.__name__:
+            litellm_logger.removeFilter(f)
+    litellm_logger.addFilter(_strip_litellm_msg)
+
     ctx.storage.gemini = genai.Client(
         api_key=ctx.config.api_key,
         http_options=types.HttpOptions(
