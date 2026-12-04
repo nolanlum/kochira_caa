@@ -20,7 +20,7 @@ from google import genai
 from google.genai import errors, types
 
 from kochira import config
-from kochira.service import Service, Config
+from kochira.service import Service, Config, background
 
 
 class QuotaState(NamedTuple):
@@ -349,6 +349,7 @@ def respond(ctx, chat_class, name, identity, thinking_level, text, print_tokens=
         ctx.respond(f"Unexpected error: {e}")
 
 @service.command("big(?P<thinking>ger|gest)?(?P<verbose> verbose)? dog(?P<text>.+)")
+@background
 def big_dog(ctx, text, thinking=None, verbose=None):
     """
     Big Dog
@@ -360,6 +361,7 @@ def big_dog(ctx, text, thinking=None, verbose=None):
     respond(ctx, GeminiChat, "Big Dog", "You are an IRC bot user called Big Dog.", thinking_level, text, print_tokens=verbose)
 
 @service.command("haro(?P<chan>-chan)?(?P<kun>-kun)?(?P<verbose>!)? (?P<text>.+)")
+@background
 def haro(ctx, text, chan=None, kun=None, verbose=None):
     """
     Haro
@@ -372,6 +374,7 @@ def haro(ctx, text, chan=None, kun=None, verbose=None):
     respond(ctx, GeminiChat, name, f"You are an IRC bot user called {name}.", thinking_level, text, print_tokens=verbose)
 
 @service.command("(?P<name>xiao jingyu|big fat fish)(?P<verbose>!)? (?P<text>.+)")
+@background
 def xiao_jingyu(ctx, name, text, verbose=None):
     """
     Xiao Jingyu
