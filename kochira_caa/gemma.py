@@ -6,14 +6,12 @@ Allows the bot to query the Gemini API to generate text.
 
 import ipaddress
 import json
-import logging
 import socket
 import textwrap
 from datetime import date
 from typing import NamedTuple
 from urllib.parse import urljoin, urlsplit
 
-import litellm
 import lxml.html
 import openai
 import requests
@@ -63,30 +61,13 @@ class Config(Config):
     token_quota = config.Field(doc="Allowable token usage per day.", default=-1)
 
     class LiteLLM(Config):
-        api_key = config.Field(doc="LiteLLM API key.")
-        api_base = config.Field(doc="LiteLLM API base URL.")
-    litellm = config.Field(doc="LiteLLM config", type=LiteLLM)
+        api_key = config.Field(doc="API key for the OpenAI-compatible endpoint.")
+        api_base = config.Field(doc="Base URL of the OpenAI-compatible endpoint.")
+    litellm = config.Field(doc="OpenAI-compatible endpoint config", type=LiteLLM)
 
 
 @service.setup
 def initialize_apis(ctx):
-    litellm.suppress_debug_info = True
-
-    # Clear LiteLLM's default stream handlers to prevent duplicate log entries.
-    for name in ("LiteLLM", "LiteLLM Proxy", "LiteLLM Router"):
-        logging.getLogger(name).handlers.clear()
-    litellm_logger = logging.getLogger("LiteLLM")
-
-    def _strip_litellm_msg(record):
-        record.msg = str(record.msg).strip()
-        return True
-
-    # Replace rather than stack the filter when the service is reloaded.
-    for f in list(litellm_logger.filters):
-        if getattr(f, "__name__", None) == _strip_litellm_msg.__name__:
-            litellm_logger.removeFilter(f)
-    litellm_logger.addFilter(_strip_litellm_msg)
-
     ctx.storage.gemini = genai.Client(
         api_key=ctx.config.api_key,
         http_options=types.HttpOptions(
@@ -95,6 +76,11 @@ def initialize_apis(ctx):
                 http_status_codes=[503],
             )
         )
+    )
+    ctx.storage.openai = openai.OpenAI(
+        api_key=ctx.config.litellm.api_key,
+        base_url=ctx.config.litellm.api_base,
+        max_retries=3,
     )
     ctx.storage.quota = QuotaState.zero()
 
@@ -128,7 +114,7 @@ class FetchTool:
         "Upgrade-Insecure-Requests": "1",
     }
 
-    # JSON-schema function definition shared by both the Gemini and LiteLLM backends.
+    # JSON-schema function definition shared by both the Gemini and OpenAI-compatible backends.
     declaration = {
         "name": "fetch_url",
         "description": "Fetch a web page or other text resource and return its text content.",
@@ -239,9 +225,9 @@ class GeminiChat:
         ]))
 
 
-class LiteLLMChat:
+class OpenAIChat:
     def __init__(self, ctx, instructions, thinking_level, contents):
-        self.config = ctx.config.litellm
+        self.client = ctx.storage.openai
         self.thinking_level = thinking_level
         self.messages = [
             {"role": "system", "content": instructions},
@@ -249,13 +235,11 @@ class LiteLLMChat:
         ]
 
     def send(self, allow_tools):
-        response = litellm.completion(
-            model="deepseek/deepseek-v4.1-flash-1017",
-            base_url=self.config.api_base,
-            api_key=self.config.api_key,
+        response = self.client.chat.completions.create(
+            model="deepseek-v4.1-flash-1017",
             reasoning_effort=self.thinking_level,
-            drop_params=True,
-            num_retries=3,
+            # DeepSeek only thinks when asked to; the effort alone is not enough.
+            extra_body={"thinking": {"type": "enabled"}},
             messages=self.messages,
             tools=[{"type": "function", "function": FetchTool.declaration}],
             tool_choice="auto" if allow_tools else "none",
@@ -362,7 +346,7 @@ def respond(ctx, chat_class, name, identity, thinking_level, text, print_tokens=
     except errors.APIError as e:
         ctx.respond(f"Gemini returned error: {e.code}: {e.message}")
     except openai.APIError as e:
-        ctx.respond(f"LiteLLM returned error: {e.message}")
+        ctx.respond(f"DeepSeek returned error: {e.message}")
     except Exception as e:
         ctx.respond(f"Unexpected error: {e}")
 
@@ -401,7 +385,7 @@ def xiao_jingyu(ctx, name, text, verbose=None):
     """
     thinking_level = 'max' if name == 'big fat fish' else 'medium'
 
-    respond(ctx, LiteLLMChat, name, f"You are DeepSeek娘 (IRC handle: {name}).", thinking_level, text, print_tokens=verbose)
+    respond(ctx, OpenAIChat, name, f"You are DeepSeek娘 (IRC handle: {name}).", thinking_level, text, print_tokens=verbose)
 
 
 @service.command("!tokenusage")
