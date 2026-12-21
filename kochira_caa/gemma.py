@@ -4,6 +4,7 @@ Ask Gemma Nye anything.
 Allows the bot to query the Gemini API to generate text.
 """
 
+import base64
 import ipaddress
 import json
 import socket
@@ -44,6 +45,16 @@ class ToolCall(NamedTuple):
     id: str | None
     name: str
     args: dict | None
+
+
+class Image(NamedTuple):
+    """An image fetched by a tool, handed to the model as an image rather than as text."""
+    mime_type: str
+    data: bytes
+
+    @property
+    def data_url(self):
+        return f"data:{self.mime_type};base64,{base64.b64encode(self.data).decode('ascii')}"
 
 
 class Turn(NamedTuple):
@@ -98,6 +109,7 @@ class FetchTool:
     timeout = 10
     max_redirects = 5
     max_bytes = 2 * 1024 * 1024
+    max_image_bytes = 10 * 1024 * 1024
     max_chars = 20000
 
     headers = {
@@ -129,7 +141,7 @@ class FetchTool:
 
     @classmethod
     def call(cls, name, args):
-        """Run a tool call from the model, returning the result or an error as text."""
+        """Run a tool call from the model, returning the result (text or an Image) or an error as text."""
         if name != cls.declaration["name"]:
             return f"Error: unknown tool {name}"
         try:
@@ -158,6 +170,12 @@ class FetchTool:
         content_type = r.headers.get("Content-Type", "")
         if not content_type.startswith(("text/", "image/", "application/json", "application/xml", "application/xhtml")):
             raise ValueError(f"unsupported content type {content_type!r}")
+        if content_type.startswith("image/"):
+            # A truncated image is useless, so refuse rather than cut it short.
+            body = r.raw.read(cls.max_image_bytes + 1, decode_content=True)
+            if len(body) > cls.max_image_bytes:
+                raise ValueError(f"image is larger than {cls.max_image_bytes} bytes")
+            return Image(content_type.split(";")[0].strip(), body)
         body = r.raw.read(cls.max_bytes, decode_content=True)
         text = body.decode(r.encoding or "utf-8", errors="replace")
         if "html" in content_type:
@@ -219,13 +237,21 @@ class GeminiChat:
         )
 
     def add_tool_results(self, results):
-        self.contents.append(types.Content(role="user", parts=[
-            types.Part.from_function_response(name=call.name, response={"result": result})
-            for call, result in results
-        ]))
+        def part(call, result):
+            if isinstance(result, Image):
+                return types.Part.from_function_response(
+                    name=call.name,
+                    response={"result": "Image attached."},
+                    parts=[types.FunctionResponsePart.from_bytes(data=result.data, mime_type=result.mime_type)],
+                )
+            return types.Part.from_function_response(name=call.name, response={"result": result})
+
+        self.contents.append(types.Content(role="user", parts=[part(call, result) for call, result in results]))
 
 
 class OpenAIChat:
+    model = "deepseek-v4.1-flash-1214"
+
     def __init__(self, ctx, instructions, thinking_level, contents):
         self.client = ctx.storage.openai
         self.thinking_level = thinking_level
@@ -236,7 +262,7 @@ class OpenAIChat:
 
     def send(self, allow_tools):
         response = self.client.chat.completions.create(
-            model="deepseek-v4.1-flash-1214",
+            model=self.model,
             reasoning_effort=self.thinking_level,
             # DeepSeek only thinks when asked to; the effort alone is not enough.
             extra_body={"thinking": {"type": "enabled"}},
@@ -271,10 +297,22 @@ class OpenAIChat:
         )
 
     def add_tool_results(self, results):
-        self.messages.extend(
-            {"role": "tool", "tool_call_id": call.id, "content": result}
-            for call, result in results
-        )
+        # Tool messages only carry text, so images follow in a user message of their own.
+        images = []
+        for call, result in results:
+            if isinstance(result, Image):
+                images.append(result)
+                result = f"Image {len(images)} is attached in the next message."
+            self.messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+        if images:
+            self.messages.append({"role": "user", "content": [
+                {"type": "text", "text": "Images returned by fetch_url, in order:"},
+                *({"type": "image_url", "image_url": {"url": image.data_url}} for image in images),
+            ]})
+
+
+class GlimmerChat(OpenAIChat):
+    model = "muse-glimmer-1.5-30b-abliterated"
 
 
 def parse_json_args(arguments):
@@ -345,7 +383,7 @@ def respond(ctx, chat_class, name, identity, thinking_level, text, print_tokens=
     except errors.APIError as e:
         ctx.respond(f"Gemini returned error: {e.code}: {e.message}")
     except openai.APIError as e:
-        ctx.respond(f"DeepSeek returned error: {e.message}")
+        ctx.respond(f"{chat_class.model} returned error: {e.message}")
     except Exception as e:
         ctx.respond(f"Unexpected error: {e}")
 
@@ -382,9 +420,12 @@ def xiao_jingyu(ctx, name, text, verbose=None):
 
     Big fat blue fish that eats plain rice.
     """
-    thinking_level = 'max' if name == 'big fat fish' else 'medium'
+    if name == 'big fat fish':
+        chat_class, thinking_level = OpenAIChat, 'max'
+    else:
+        chat_class, thinking_level = GlimmerChat, 'xhigh'
 
-    respond(ctx, OpenAIChat, name, f"You are DeepSeek娘 ({name}), the unofficial DeepSeek blue whale-girl mesugaki sometimes-tsundere maid.", thinking_level, text, print_tokens=verbose)
+    respond(ctx, chat_class, name, f"You are DeepSeek娘 ({name}), the unofficial DeepSeek blue whale-girl mesugaki sometimes-tsundere maid.", thinking_level, text, print_tokens=verbose)
 
 
 @service.command("!tokenusage")
