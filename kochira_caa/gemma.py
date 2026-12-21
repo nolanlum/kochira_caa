@@ -64,6 +64,7 @@ class Turn(NamedTuple):
     text: str
     calls: list[ToolCall]
     usage: Usage
+    finish_reason: str | None
 
 
 service = Service(__name__, __doc__)
@@ -256,6 +257,11 @@ class GeminiChat:
             # Kept as-is so thought signatures survive into the next request.
             self.contents.append(content)
 
+        if response.candidates:
+            finish_reason = response.candidates[0].finish_reason
+        else:
+            finish_reason = getattr(response.prompt_feedback, "block_reason", None)
+
         m = response.usage_metadata
         return Turn(
             text="".join(part.text for part in parts if part.text and not part.thought),
@@ -264,7 +270,16 @@ class GeminiChat:
                 for part in parts if part.function_call
             ],
             usage=Usage(m.prompt_token_count or 0, m.thoughts_token_count or 0, m.total_token_count or 0),
+            finish_reason=str(finish_reason) if finish_reason else None,
         )
+
+    def add_note(self, text):
+        # Merged into a trailing user turn (e.g. tool results) rather than starting a second one.
+        part = types.Part(text=text)
+        if self.contents[-1].role == "user":
+            self.contents[-1].parts.append(part)
+        else:
+            self.contents.append(types.Content(role="user", parts=[part]))
 
     def add_tool_results(self, results):
         def part(call, result):
@@ -325,7 +340,11 @@ class OpenAIChat:
             text=message.content or "",
             calls=[ToolCall(call.id, call.function.name, parse_json_args(call.function.arguments)) for call in tool_calls],
             usage=Usage(m.prompt_tokens, (details.reasoning_tokens or 0) if details else 0, m.total_tokens),
+            finish_reason=response.choices[0].finish_reason,
         )
+
+    def add_note(self, text):
+        self.messages.append({"role": "user", "content": text})
 
     def add_tool_results(self, results):
         # Tool messages only carry text, so images follow in a user message of their own.
@@ -352,7 +371,10 @@ def parse_json_args(arguments):
     except ValueError:
         return None
 
-def generate(chat, emit, max_tool_rounds=3):
+NO_MORE_TOOLS_NOTE = "Tools are no longer available. Reply now with your message, using what you already have."
+EMPTY_REPLY_NOTE = "Your last reply was empty. Reply now with your message; tools are not available."
+
+def generate(chat, emit, max_tool_rounds=5):
     """
     Run the chat to completion, executing any tools the model asks for.
 
@@ -368,6 +390,23 @@ def generate(chat, emit, max_tool_rounds=3):
             break
         emit(turn.text)
         chat.add_tool_results([(call, FetchTool.call(call.name, call.args)) for call in turn.calls])
+        if round + 1 == max_tool_rounds:
+            # Without being told, models often answer a silent tools-off round with nothing at all.
+            chat.add_note(NO_MORE_TOOLS_NOTE)
+
+    if not turn.text.strip():
+        service.logger.warning(
+            "%s returned an empty reply (finish_reason=%s, thoughts=%d); retrying",
+            chat.model, turn.finish_reason, turn.usage.thoughts,
+        )
+        chat.add_note(EMPTY_REPLY_NOTE)
+        turn = chat.send(allow_tools=False)
+        usage += turn.usage
+        if not turn.text.strip():
+            service.logger.warning(
+                "%s returned an empty reply again (finish_reason=%s, thoughts=%d)",
+                chat.model, turn.finish_reason, turn.usage.thoughts,
+            )
     return turn.text, usage
 
 def respond(ctx, chat_class, name, identity, thinking_level, text, print_tokens=None):
@@ -405,7 +444,10 @@ def respond(ctx, chat_class, name, identity, thinking_level, text, print_tokens=
     try:
         response, usage = generate(chat_class(ctx, instructions, thinking_level, contents), say)
         record_quota_usage(ctx, usage.total)
-        say(response)
+        if response.strip():
+            say(response)
+        else:
+            ctx.respond(f"{chat_class.model} returned an empty response.")
 
         if print_tokens:
             ctx.message(
