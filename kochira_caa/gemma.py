@@ -156,7 +156,7 @@ class FetchTool:
         r.raise_for_status()
 
         content_type = r.headers.get("Content-Type", "")
-        if not content_type.startswith(("text/", "application/json", "application/xml", "application/xhtml")):
+        if not content_type.startswith(("text/", "image/", "application/json", "application/xml", "application/xhtml")):
             raise ValueError(f"unsupported content type {content_type!r}")
         body = r.raw.read(cls.max_bytes, decode_content=True)
         text = body.decode(r.encoding or "utf-8", errors="replace")
@@ -236,7 +236,7 @@ class OpenAIChat:
 
     def send(self, allow_tools):
         response = self.client.chat.completions.create(
-            model="deepseek-v4.1-flash-1017",
+            model="deepseek-v4.1-flash-1214",
             reasoning_effort=self.thinking_level,
             # DeepSeek only thinks when asked to; the effort alone is not enough.
             extra_body={"thinking": {"type": "enabled"}},
