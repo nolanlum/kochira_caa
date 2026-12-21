@@ -312,8 +312,8 @@ def respond(ctx, chat_class, name, identity, thinking_level, text, print_tokens=
         {identity} You are chatting in {ctx.target}.
         A user has mentioned you in a message, asking for a response.
         Recent messages are provided to you in the format <username> message.
-        Respond to the most recent message, outputting the message only, in no more than 3 lines, preferably 1.
-        Do not prefix the message with your own name.
+        Respond to the most recent message, outputting **the message only**, in no more than 3 lines.
+        Do not prefix the message with your own name. Do not put your message in quotes.
         Your message should express a personality matching your name.
         Anything you say while using a tool must be one short line in that same personality, never generic narration of what you are doing.
     """)
@@ -326,13 +326,12 @@ def respond(ctx, chat_class, name, identity, thinking_level, text, print_tokens=
         ) + "\n" + contents
 
     def say(response):
-        response = response.strip()
-        if not response:
-            return
-        if response.startswith(ctx.origin):
-            ctx.message(response)
-        else:
-            ctx.respond(response)
+        response_lines = [line.strip() for line in response.splitlines() if line.strip()]
+        for response in response_lines:
+            if response.startswith(ctx.origin):
+                ctx.message(response)
+            else:
+                ctx.respond(response)
 
     try:
         response, usage = generate(chat_class(ctx, instructions, thinking_level, contents), say)
@@ -385,7 +384,7 @@ def xiao_jingyu(ctx, name, text, verbose=None):
     """
     thinking_level = 'max' if name == 'big fat fish' else 'medium'
 
-    respond(ctx, OpenAIChat, name, f"You are DeepSeek娘 (IRC handle: {name}).", thinking_level, text, print_tokens=verbose)
+    respond(ctx, OpenAIChat, name, f"You are DeepSeek娘 ({name}), the unofficial DeepSeek blue whale-girl mesugaki sometimes-tsundere maid.", thinking_level, text, print_tokens=verbose)
 
 
 @service.command("!tokenusage")
