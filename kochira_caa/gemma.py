@@ -9,6 +9,8 @@ import ipaddress
 import json
 import socket
 import textwrap
+import time
+from contextlib import contextmanager
 from datetime import date
 from typing import NamedTuple
 from urllib.parse import urljoin, urlsplit
@@ -143,15 +145,27 @@ class FetchTool:
     def call(cls, name, args):
         """Run a tool call from the model, returning the result (text or an Image) or an error as text."""
         if name != cls.declaration["name"]:
+            service.logger.warning("Model called unknown tool %s with %r", name, args)
             return f"Error: unknown tool {name}"
         try:
             url = args["url"]
         except (KeyError, TypeError):
+            service.logger.warning("Model called %s without a url: %r", name, args)
             return "Error: missing url argument"
+
+        service.logger.info("Tool call %s: %s", name, url)
+        start = time.monotonic()
         try:
-            return cls.fetch(url)
+            result = cls.fetch(url)
         except Exception as e:
+            service.logger.warning("Tool call %s: %s failed after %.2fs: %s", name, url, time.monotonic() - start, e)
             return f"Error: {e}"
+        if isinstance(result, Image):
+            size = f"{result.mime_type}, {len(result.data)} bytes"
+        else:
+            size = f"{len(result)} chars of text"
+        service.logger.info("Tool call %s: %s returned %s in %.2fs", name, url, size, time.monotonic() - start)
+        return result
 
     @classmethod
     def fetch(cls, url):
@@ -159,6 +173,7 @@ class FetchTool:
         for _ in range(cls.max_redirects + 1):
             cls.check_public(url)
             r = requests.get(url, headers=cls.headers, timeout=cls.timeout, stream=True, allow_redirects=False)
+            service.logger.info("GET %s -> %d %s", url, r.status_code, r.headers.get("Content-Type", ""))
             if not r.is_redirect:
                 break
             url = urljoin(url, r.headers["Location"])
@@ -199,7 +214,21 @@ class FetchTool:
                 raise ValueError("address is not public")
 
 
+@contextmanager
+def log_completion(model):
+    """Log how long a completion request takes to return, or to fail."""
+    start = time.monotonic()
+    try:
+        yield
+    except Exception as e:
+        service.logger.warning("%s completion failed after %.2fs: %s", model, time.monotonic() - start, e)
+        raise
+    service.logger.info("%s completion returned in %.2fs", model, time.monotonic() - start)
+
+
 class GeminiChat:
+    model = "gemini-3.5-flash-lite"
+
     def __init__(self, ctx, instructions, thinking_level, contents):
         self.client = ctx.storage.gemini
         self.instructions = instructions
@@ -207,19 +236,20 @@ class GeminiChat:
         self.contents = [types.Content(role="user", parts=[types.Part(text=contents)])]
 
     def send(self, allow_tools):
-        response = self.client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            config=types.GenerateContentConfig(
-                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                thinking_config=types.ThinkingConfig(thinking_level=self.thinking_level),
-                system_instruction=self.instructions,
-                tools=[types.Tool(function_declarations=[FetchTool.declaration])],
-                tool_config=types.ToolConfig(
-                    function_calling_config=types.FunctionCallingConfig(mode="AUTO" if allow_tools else "NONE")
+        with log_completion(self.model):
+            response = self.client.models.generate_content(
+                model=self.model,
+                config=types.GenerateContentConfig(
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                    thinking_config=types.ThinkingConfig(thinking_level=self.thinking_level),
+                    system_instruction=self.instructions,
+                    tools=[types.Tool(function_declarations=[FetchTool.declaration])],
+                    tool_config=types.ToolConfig(
+                        function_calling_config=types.FunctionCallingConfig(mode="AUTO" if allow_tools else "NONE")
+                    ),
                 ),
-            ),
-            contents=self.contents,
-        )
+                contents=self.contents,
+            )
         content = response.candidates[0].content if response.candidates else None
         parts = (content.parts if content else None) or []
         if content:
@@ -261,15 +291,16 @@ class OpenAIChat:
         ]
 
     def send(self, allow_tools):
-        response = self.client.chat.completions.create(
-            model=self.model,
-            reasoning_effort=self.thinking_level,
-            # DeepSeek only thinks when asked to; the effort alone is not enough.
-            extra_body={"thinking": {"type": "enabled"}},
-            messages=self.messages,
-            tools=[{"type": "function", "function": FetchTool.declaration}],
-            tool_choice="auto" if allow_tools else "none",
-        )
+        with log_completion(self.model):
+            response = self.client.chat.completions.create(
+                model=self.model,
+                reasoning_effort=self.thinking_level,
+                # DeepSeek only thinks when asked to; the effort alone is not enough.
+                extra_body={"thinking": {"type": "enabled"}},
+                messages=self.messages,
+                tools=[{"type": "function", "function": FetchTool.declaration}],
+                tool_choice="auto" if allow_tools else "none",
+            )
         message = response.choices[0].message
         tool_calls = message.tool_calls or []
 
@@ -412,7 +443,7 @@ def haro(ctx, text, chan=None, kun=None, verbose=None):
 
     respond(ctx, GeminiChat, name, f"You are an IRC bot user called {name}.", thinking_level, text, print_tokens=verbose)
 
-@service.command("(?P<name>xiao jingyu|big fat fish)(?P<verbose>!)? (?P<text>.+)")
+@service.command("(?P<name>xiao jingyu|big fat fish)(?P<verbose>!)?(?:[,:])? (?P<text>.+)")
 @background
 def xiao_jingyu(ctx, name, text, verbose=None):
     """
